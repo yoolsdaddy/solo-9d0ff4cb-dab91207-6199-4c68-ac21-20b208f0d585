@@ -368,6 +368,146 @@ def main() -> int:
     st, h = http("GET", "/api/health")
     check("health 仍报告权威控制可达", st == 200 and h.get("auth_ctrl_reachable") is True)
 
+    # ---------- T9 短名解析：有序后缀选第一个确认存在的全名 ----------
+    print("\n[T9] 短名解析 /api/query/shortname")
+
+
+    def sn(body: dict, timeout: float = 30.0):
+        st, obj = http("POST", "/api/query/shortname", body, timeout=timeout)
+        return st, obj
+
+    sn_suffixes = [f"lab-{run}.lan", f"shared-{run}.lan", f"corp-{run}.lan"]
+    sn_cfg = {
+        "delay_ms": 0, "negative_ttl": 3, "record_ttl": 60,
+        "records": {
+            # 同一短名：lab 后缀只有 A，shared 后缀只有 AAAA（题目要演示的情形）
+            f"printer.{sn_suffixes[0]}": {"A": ["10.60.0.5"], "AAAA": []},
+            f"printer.{sn_suffixes[1]}": {"A": [], "AAAA": ["fd00:60::5"]},
+        },
+    }
+    put_config(sn_cfg)
+    http("POST", "/api/cache/clear")
+    http("POST", "/api/stats/reset")
+
+    st, r = sn({"short_name": "printer", "suffixes": sn_suffixes[:2], "time_limit_ms": 5000})
+    check("短名接口 200 且结果为 selected",
+          st == 200 and r.get("result") == "selected" and r.get("found") is True,
+          json.dumps(r, ensure_ascii=False)[:220])
+    check("按后缀顺序选中第一个存在的全名（仅 A 的那个）",
+          r.get("selected_name") == f"printer.{sn_suffixes[0]}"
+          and r.get("selected_index") == 0,
+          f"selected={r.get('selected_name')} idx={r.get('selected_index')}")
+    check("A 与 AAAA 都取自选中的全名：A 有地址、AAAA 无地址",
+          r.get("addresses", {}).get("A") == ["10.60.0.5"]
+          and r.get("addresses", {}).get("AAAA") == [],
+          str(r.get("addresses")))
+    check("未借用第二个后缀的 IPv6",
+          not any("fd00:60::5" in (a.get("data") or "")
+                  for qt in ("A", "AAAA") for a in (r["answers"][qt].get("answers") or [])))
+    check("只查了选中候选一个（未继续查后面的后缀）",
+          len(r.get("checked_candidates", [])) == 1,
+          str([c["name"] for c in r.get("checked_candidates", [])]))
+    check("选中候选的 A=address、AAAA=nodata 判定",
+          r["checked_candidates"][0]["type_status"] == {"A": "address", "AAAA": "nodata"},
+          str(r["checked_candidates"][0]["type_status"]))
+
+    # 第一个后缀不存在 -> 跳过 -> 选中第二个（只有 AAAA）
+    put_config({"delay_ms": 0, "negative_ttl": 3, "record_ttl": 60,
+                "records": {f"printer.{sn_suffixes[1]}": {"A": [], "AAAA": ["fd00:60::5"]}}})
+    http("POST", "/api/cache/clear")
+    http("POST", "/api/stats/reset")
+    st, r2 = sn({"short_name": "printer", "suffixes": sn_suffixes[:2], "time_limit_ms": 5000})
+    check("第一个后缀两类都 NXDOMAIN 时跳过，选中第二个全名",
+          r2.get("result") == "selected"
+          and r2.get("selected_name") == f"printer.{sn_suffixes[1]}"
+          and r2.get("checked_candidates")[0]["status"] == "absent",
+          json.dumps(r2.get("checked_candidates"), ensure_ascii=False)[:200])
+    check("选中第二个后 A 无地址、AAAA 有地址",
+          r2.get("addresses", {}).get("A") == []
+          and r2.get("addresses", {}).get("AAAA") == ["fd00:60::5"],
+          str(r2.get("addresses")))
+
+    # 全部不存在 -> 未找到
+    put_config({"delay_ms": 0, "negative_ttl": 3, "record_ttl": 60, "records": {}})
+    http("POST", "/api/cache/clear")
+    st, r3 = sn({"short_name": "printer", "suffixes": sn_suffixes, "time_limit_ms": 3000})
+    check("所有候选都 NXDOMAIN 时返回 not_found",
+          r3.get("result") == "not_found" and r3.get("found") is False
+          and r3.get("selected_name") is None,
+          json.dumps(r3, ensure_ascii=False)[:200])
+    check("未找到时列出全部 3 个候选为 absent",
+          [c["status"] for c in r3["checked_candidates"]] == ["absent", "absent", "absent"],
+          str([c["status"] for c in r3["checked_candidates"]]))
+
+    # 前面的候选卡住：超时，后面有地址也不能顶替
+    put_config({"delay_ms": 3000, "negative_ttl": 3, "record_ttl": 60,
+                "records": {f"printer.{sn_suffixes[1]}": {"A": [], "AAAA": ["fd00:60::5"]}}})
+    http("POST", "/api/cache/clear")
+    st, r4 = sn({"short_name": "printer", "suffixes": sn_suffixes[:2], "time_limit_ms": 8000},
+                timeout=30)
+    check("第一个候选回源超时 -> result=stuck 且报出卡住的全名",
+          r4.get("result") == "stuck"
+          and r4.get("stuck_name") == f"printer.{sn_suffixes[0]}"
+          and r4.get("stuck_reason") == "upstream_timeout"
+          and r4.get("selected_name") is None,
+          json.dumps({k: r4.get(k) for k in ("result", "stuck_name", "stuck_reason")},
+                     ensure_ascii=False))
+    check("卡住时不检查后面的候选、绝不顶替",
+          len(r4["checked_candidates"]) == 1
+          and r4["checked_candidates"][0]["status"] == "stuck"
+          and not any("fd00:60::5" in json.dumps(c, ensure_ascii=False)
+                      for c in r4["checked_candidates"]),
+          str([c["name"] for c in r4["checked_candidates"]]))
+
+    # 时限到达但 A 已答地址、AAAA 仍在途 -> 选定该名，AAAA 标超时
+    late = f"late-{run}.lan"
+    put_config({"delay_ms": 0, "negative_ttl": 3, "record_ttl": 60,
+                "records": {f"printer.{late}": {"A": ["10.61.0.1"], "AAAA": ["fd00:61::1"]}}})
+    http("POST", "/api/cache/clear")
+    http("POST", "/api/stats/reset")
+    q(f"printer.{late}", "A")  # 先把 A 放进正缓存
+    put_config({"delay_ms": 3000, "negative_ttl": 3, "record_ttl": 60,
+                "records": {f"printer.{late}": {"A": ["10.61.0.1"], "AAAA": ["fd00:61::1"]}}})
+    st, r_late = sn({"short_name": "printer", "suffixes": [late], "time_limit_ms": 500})
+    check("时限到达但 A 已命中地址 -> 仍选定该全名并返回已收到的答复",
+          r_late.get("result") == "selected"
+          and r_late.get("selected_name") == f"printer.{late}"
+          and r_late.get("addresses", {}).get("A") == ["10.61.0.1"],
+          json.dumps({k: r_late.get(k) for k in ("result", "selected_name", "addresses")},
+                     ensure_ascii=False))
+    check("未返回的 AAAA 被标记为超时（合成答复，不冒充真实回源）",
+          r_late.get("timed_out_types") == ["AAAA"]
+          and r_late["answers"]["AAAA"].get("synthetic") is True
+          and r_late["answers"]["AAAA"]["error"]["type"] == "timeout",
+          json.dumps(r_late.get("answers", {}).get("AAAA", {}).get("error"),
+                     ensure_ascii=False))
+
+    http("POST", "/api/cache/clear")
+    put_config({"delay_ms": 3000, "negative_ttl": 3, "record_ttl": 60,
+                "records": {f"printer.{late}": {"A": ["10.61.0.1"], "AAAA": ["fd00:61::1"]}}})
+    st, r5 = sn({"short_name": "printer", "suffixes": [late], "time_limit_ms": 500},
+                timeout=30)
+    check("整轮时限先于回源答复到达、尚无类型确认存在时按卡住（deadline）上报",
+          r5.get("result") == "stuck" and r5.get("stuck_reason") == "deadline"
+          and r5.get("stuck_name") == f"printer.{late}"
+          and r5.get("deadline_reached") is True
+          and r5.get("elapsed_ms", 9999) < 1500,
+          json.dumps({k: r5.get(k) for k in ("result", "stuck_reason", "stuck_name",
+                                             "deadline_reached", "elapsed_ms")},
+                     ensure_ascii=False))
+
+    # 参数校验
+    st, bad = sn({"short_name": "printer", "suffixes": ["a.lan"], "time_limit_ms": 10})
+    check("time_limit_ms 过小返回 400", st == 400 and bad.get("result") == "invalid", str(bad)[:160])
+    st, bad2 = sn({"short_name": "printer", "suffixes": ["a.lan", "b.lan", "c.lan", "d.lan", "e.lan"],
+                   "time_limit_ms": 5000})
+    check("后缀超过 4 个返回 400", st == 400 and bad2.get("result") == "invalid", str(bad2)[:160])
+    st, bad3 = sn({"short_name": "", "suffixes": ["a.lan"], "time_limit_ms": 5000})
+    check("空短名返回 400", st == 400 and bad3.get("result") == "invalid", str(bad3)[:160])
+
+    put_config(cfg0)
+    http("POST", "/api/cache/clear")
+
     # ---------- T8 绕过 HTTP，直连权威 DNS 端口验证真实报文 ----------
     print("\n[T8] 直连权威 DNS 端口的真实 DNS 报文检查")
     try:

@@ -547,8 +547,184 @@ async function refreshStats() {
   } catch { /* ignore */ }
 }
 
-/* ------------------------------- 演练向导 ------------------------------- */
-const SCENARIO_INIT = {
+/* ------------------------------ 短名解析 ------------------------------ */
+const SN_STATUS_META = {
+  address: { label: "有地址", cls: "badge-rcode-ok" },
+  nodata: { label: "NODATA（该类缺记录）", cls: "badge-rcode-nodata" },
+  nxdomain: { label: "NXDOMAIN", cls: "badge-rcode-nx" },
+  timeout: { label: "超时", cls: "badge-rcode-fail" },
+  error: { label: "回源错误", cls: "badge-rcode-fail" },
+};
+
+/* 网页演示：同一短名 printer 在两个后缀下分别只有 A / 只有 AAAA。 */
+const SN_SCENARIO = {
+  delay_ms: 0,
+  negative_ttl: 10,
+  record_ttl: 60,
+  records: {
+    "printer.lab.lan": { A: ["10.60.0.5"], AAAA: [] },
+    "printer.shared.lan": { A: [], AAAA: ["fd00:60::5"] },
+    "demo.lan": { A: ["10.0.0.11"], AAAA: ["fd00:10::11"] },
+    "timeout-demo.lan": { A: ["10.99.0.9"], AAAA: [] },
+  },
+};
+
+async function applyShortnameDemo() {
+  const btn = $("#sn-demo-btn");
+  btn.disabled = true;
+  try {
+    await api("/api/cache/clear", { method: "POST" });
+    await applyConfigObject(
+      JSON.parse(JSON.stringify(SN_SCENARIO)),
+      "短名演示源已写入：printer.lab.lan 只有 A=10.60.0.5，printer.shared.lan 只有 AAAA=fd00:60::5；解析缓存已清空。"
+    );
+    $("#sn-name").value = "printer";
+    $("#sn-suffixes").value = "lab.lan\nshared.lan";
+    $("#sn-limit").value = "5000";
+    toast("已写入短名演示源，点“按后缀顺序解析短名”查看结果", "ok");
+  } catch (e) {
+    toast(`写入演示源失败：${e.message}`, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function snProbeCell(probe, qtype) {
+  if (!probe) {
+    return `<span class="badge badge-rcode-fail">无答复</span>`;
+  }
+  if (!probe.ok) {
+    const kind = probe.synthetic ? "整轮时限内未返回" : (probe.error?.type || "error");
+    const label = kind === "timeout" || probe.synthetic ? "超时" : `失败 · ${probe.error?.type || "error"}`;
+    return `<span class="badge badge-rcode-fail">${esc(label)}</span>`;
+  }
+  if (probe.answers?.length) {
+    return probe.answers.map((a) =>
+      `<span class="answer-chip sn-chip"><span class="atype">${esc(a.qtype || qtype)}</span>${esc(a.data)}</span>`
+    ).join(" ");
+  }
+  if (probe.rcode === 3) return `<span class="badge badge-rcode-nx">NXDOMAIN</span>`;
+  return `<span class="badge badge-rcode-nodata">NODATA</span>`;
+}
+
+function snCandidateRow(c) {
+  const statusMeta = {
+    exists: { label: "确认存在", cls: "badge-rcode-ok" },
+    absent: { label: "两类 NXDOMAIN · 跳过", cls: "badge-rcode-nx" },
+    stuck: { label: "无法确认", cls: "badge-rcode-fail" },
+  }[c.status];
+  const typeBadges = ["A", "AAAA"].map((qt) => {
+    const meta = SN_STATUS_META[c.type_status[qt]] || { label: c.type_status[qt], cls: "" };
+    return `<span class="badge ${meta.cls}" title="${esc(qt)}">${esc(qt)} · ${esc(meta.label)}</span>`;
+  }).join(" ");
+  return `<tr>
+    <td class="mono-cell">${c.index + 1}</td>
+    <td class="mono-cell">${esc(c.name)}</td>
+    <td><span class="badge ${statusMeta.cls}">${esc(statusMeta.label)}</span><div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">${typeBadges}</div></td>
+    <td>${snProbeCell(c.probes.A, "A")}</td>
+    <td>${snProbeCell(c.probes.AAAA, "AAAA")}</td>
+  </tr>`;
+}
+
+function renderShortname(d) {
+  const area = $("#shortname-result");
+  const banner = {
+    selected: { cls: "sn-banner-ok", title: `✅ 已选定全名：${d.selected_name}` },
+    stuck: { cls: "sn-banner-stuck", title: `⛔ 卡在候选：${d.stuck_name}` },
+    not_found: { cls: "sn-banner-miss", title: "∅ 未找到：所有候选全名都不存在" },
+    invalid: { cls: "sn-banner-miss", title: "请求参数不合法" },
+  }[d.result] || { cls: "", title: d.result };
+
+  let detail = "";
+  if (d.result === "selected") {
+    const addr = d.addresses || {};
+    const chips = [];
+    for (const qt of ["A", "AAAA"]) {
+      if (addr[qt]?.length) {
+        chips.push(addr[qt].map((ip) =>
+          `<span class="answer-chip" style="margin-right:6px"><span class="atype">${qt}</span>${esc(ip)}</span>`).join(""));
+      } else {
+        const to = (d.timed_out_types || []).includes(qt);
+        chips.push(to
+          ? `<span class="badge badge-rcode-fail">${qt} · 超时（时限内未返回）</span>`
+          : `<span class="badge badge-rcode-nodata">${qt} · 无地址 (NODATA/NXDOMAIN)</span>`);
+      }
+    }
+    detail = `
+      <div class="sn-detail">
+        <span class="hint-inline">该名地址（A 与 AAAA 均取自同一个全名）：</span>
+        <div style="margin-top:6px">${chips.join("")}</div>
+      </div>`;
+  } else if (d.result === "stuck") {
+    detail = `<div class="sn-detail"><span class="hint-inline">卡住原因：</span>${esc(({
+      deadline: "整轮时限已到，前面的候选仍未确认存在",
+      upstream_timeout: "该候选回源超时，无法确认是否存在",
+      upstream_error: "该候选回源出错，无法确认是否存在",
+    })[d.stuck_reason] || d.stuck_reason)}
+      <div class="sn-warn">后面的候选即使有地址也不会顶替；请修复该后缀对应的权威源或放宽时限后重试。</div></div>`;
+  }
+
+  const checked = d.checked_candidates || [];
+  const table = checked.length
+    ? `<div class="table-wrap" style="margin-top:12px">
+        <table class="grid">
+          <thead><tr><th style="width:42px">顺序</th><th>候选全名</th><th style="width:150px">判定</th><th>A 答复</th><th>AAAA 答复</th></tr></thead>
+          <tbody>${checked.map(snCandidateRow).join("")}</tbody>
+        </table>
+      </div>`
+    : `<p class="hint">未发起任何候选查询。</p>`;
+
+  area.innerHTML = `
+    <div class="sn-banner ${banner.cls}">
+      <div class="sn-banner-title">${esc(banner.title)}</div>
+      <div class="hint-inline">${esc(d.message || "")}</div>
+      <div class="sn-meta">整轮耗时 ${fmtMs(d.elapsed_ms)} · 时限 ${d.time_limit_ms}ms
+        ${d.deadline_reached ? " · 已到时限" : ""} · 候选 ${(d.candidates || []).length} 个
+        · 累计回源 #${d.upstream_count_after ?? "—"}</div>
+    </div>
+    ${detail}
+    ${table}`;
+  refreshStats();
+}
+
+function readShortnameForm() {
+  const short = ($("#sn-name").value || "").trim();
+  const suffixes = ($("#sn-suffixes").value || "")
+    .split(/[\n,，;；]+/).map((s) => s.trim()).filter(Boolean);
+  const limit = Number($("#sn-limit").value);
+  if (!short) { toast("请输入短名", "err"); return null; }
+  if (!suffixes.length) { toast("至少填 1 个后缀", "err"); return null; }
+  if (suffixes.length > 4) { toast("后缀最多 4 个", "err"); return null; }
+  return { short_name: short, suffixes, time_limit_ms: limit };
+}
+
+async function runShortname() {
+  const body = readShortnameForm();
+  if (!body) return null;
+  const btn = $("#sn-btn");
+  const busy = $("#sn-busy");
+  btn.disabled = true;
+  busy.innerHTML = `<span class="spinner"></span> 解析中…`;
+  try {
+    const d = await api("/api/query/shortname", { method: "POST", body });
+    renderShortname(d);
+    if (d.result === "selected") toast(`已选定 ${d.selected_name}`, "ok");
+    else if (d.result === "stuck") toast(`卡在 ${d.stuck_name}，不能用后面的候选顶替`, "err");
+    else toast("未找到匹配的候选全名", "err");
+    return d;
+  } catch (e) {
+    renderShortname({ result: "invalid", ok: false, message: e.message, elapsed_ms: 0,
+      time_limit_ms: body.time_limit_ms, candidates: body.suffixes.map((s) => `${body.short_name}.${s}`),
+      checked_candidates: [], upstream_count_after: 0 });
+    toast(`短名解析失败：${e.message}`, "err");
+    return null;
+  } finally {
+    btn.disabled = false;
+    busy.textContent = "";
+  }
+}
+
+/* ------------------------------- 演练向导 ------------------------------- */const SCENARIO_INIT = {
   delay_ms: 250,
   negative_ttl: 8,
   record_ttl: 60,
@@ -726,6 +902,9 @@ setInterval(() => {
 /* --------------------------------- 绑定 --------------------------------- */
 $("#query-btn").addEventListener("click", () => runQuery());
 $("#q-name").addEventListener("keydown", (e) => { if (e.key === "Enter") runQuery(); });
+$("#sn-btn").addEventListener("click", runShortname);
+$("#sn-demo-btn").addEventListener("click", applyShortnameDemo);
+$("#sn-name").addEventListener("keydown", (e) => { if (e.key === "Enter") runShortname(); });
 $("#burst-btn").addEventListener("click", () => runBurst(Number($("#burst-n").value)));
 $("#both-btn").addEventListener("click", runBoth);
 

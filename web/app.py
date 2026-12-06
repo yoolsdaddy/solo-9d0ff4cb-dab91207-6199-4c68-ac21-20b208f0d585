@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, jsonify, render_template, request
 
 from resolver import Resolver
+from shortname import ShortnameInputError, parse_request, resolve_shortname
 
 app = Flask(__name__)
 
@@ -130,6 +131,24 @@ def api_query():
     name = data.get("name") or ""
     qtype = data.get("type") or "A"
     return jsonify(resolver.resolve(str(name), str(qtype)))
+
+
+@app.post("/api/query/shortname")
+def api_query_shortname():
+    """短名解析：1 个短名 + 最多 4 个有序后缀 + 整轮时限（毫秒）。"""
+    payload = request.get_json(silent=True)
+    try:
+        params = parse_request(payload)
+    except ShortnameInputError as exc:
+        return jsonify({
+            "ok": False,
+            "result": "invalid",
+            "error": {"type": "bad_request", "message": str(exc)},
+        }), 400
+    result = resolve_shortname(
+        resolver, params["short_name"], params["suffixes"], params["limit_ms"]
+    )
+    return jsonify(result)
 
 
 @app.post("/api/query/burst")

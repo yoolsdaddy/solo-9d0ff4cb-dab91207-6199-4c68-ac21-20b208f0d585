@@ -123,9 +123,38 @@
 
   <!-- 右列：查询 + 结果 + 缓存 + 日志 -->
   <div class="col-right">
+    <section class="card" id="shortname-card">
+      <div class="card-head"><h2>⑥ 短名解析（先本实验区，再共享区）</h2></div>
+      <p class="hint shortname-hint">输入一个短名、最多 4 个<strong>有序</strong>后缀和整轮时限。按后缀顺序生成候选全名，对每个候选同时查 A 与 AAAA：
+        任一类有地址或返回 NODATA 即确认该全名存在；两类都 NXDOMAIN 才跳过；按顺序选中第一个确认存在的全名，A/AAAA 都取自这一个全名。
+        前面的候选无法确认时立即报“卡住的全名”，不会用后面已有地址的候选顶替。</p>
+
+      <div class="shortname-form">
+        <label class="field">
+          <span>短名</span>
+          <input id="sn-name" type="text" value="printer" placeholder="例如 printer" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">
+          <span>有序后缀（每行一个，按顺序尝试，最多 4 个）</span>
+          <textarea id="sn-suffixes" rows="3" spellcheck="false" placeholder="lab.lan&#10;shared.lan">lab.lan
+shared.lan</textarea>
+        </label>
+        <label class="field">
+          <span>整轮时限（毫秒，50–60000）</span>
+          <input id="sn-limit" type="number" min="50" max="60000" step="50" value="5000">
+        </label>
+      </div>
+      <div class="row-actions">
+        <button class="btn primary" id="sn-btn" type="button">按后缀顺序解析短名</button>
+        <button class="btn" id="sn-demo-btn" type="button">写入演示源（同一短名：一个只有 A、一个只有 AAAA）</button>
+        <span class="hint-inline" id="sn-busy"></span>
+      </div>
+
+      <div id="shortname-result"></div>
+    </section>
+
     <section class="card" id="query-card">
       <div class="card-head"><h2>③ 发起查询（后端走真实 DNS 回源）</h2></div>
-
       <div class="query-bar">
         <input id="q-name" class="name-input" type="text" value="device.lan"
                placeholder="输入域名，例如 device.lan" autocomplete="off" spellcheck="false">
