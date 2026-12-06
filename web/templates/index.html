@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>内网 DNS 解析演练台 · Flask + dnslib</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<script id="bootstrap" type="application/json">{{ bootstrap | tojson }}</script>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">DNS</div>
+    <div>
+      <h1>内网设备补地址 · DNS 解析等待演练台</h1>
+      <p class="subtitle">浏览器并发 → Flask 缓存/单飞 → <strong>真实 DNS/UDP</strong> → dnslib 权威源</p>
+    </div>
+  </div>
+  <div class="health-pills">
+    <span id="pill-web" class="pill pill-muted">Web 检测中…</span>
+    <span id="pill-auth" class="pill pill-muted">权威源检测中…</span>
+    <span id="pill-endpoint" class="pill pill-mono"></span>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- 左列：演练脚本 + 源配置 -->
+  <div class="col-left">
+    <section class="card" id="wizard-card">
+      <div class="card-head">
+        <h2>① 演练脚本：设备刚补了地址，终端还要等多久？</h2>
+      </div>
+      <ol class="wizard-steps">
+        <li>
+          <div class="step-text">
+            <b>写入初始权威源</b>
+            <span>安排 <code>device.lan</code> 尚不存在（NXDOMAIN），负 TTL 8s、延迟 250ms；另含 v4only / v6only 演示名。</span>
+          </div>
+          <button class="btn small primary" data-wizard="init">执行步骤 1</button>
+        </li>
+        <li>
+          <div class="step-text">
+            <b>查询 device.lan 的 A 记录</b>
+            <span>预期 NXDOMAIN；页面显示名字级负缓存剩余时间，A/AAAA 之后共用。</span>
+          </div>
+          <button class="btn small" data-wizard="query-a">执行步骤 2</button>
+        </li>
+        <li>
+          <div class="step-text">
+            <b>同名同类并发 6 次</b>
+            <span>向导先清空缓存构造冷未命中队列；6 个真实 HTTP 并发只产生 1 次回源，其余合并到同一在途请求。</span>
+          </div>
+          <button class="btn small" data-wizard="burst">执行步骤 3</button>
+        </li>
+        <li>
+          <div class="step-text">
+            <b>网管在权威源给 device.lan 补 A = 10.30.0.21</b>
+            <span>应用新配置但<strong>不清缓存</strong>；立刻再查仍命中旧负缓存，剩余时间按原 TTL 递减。</span>
+          </div>
+          <button class="btn small" data-wizard="add-record">执行步骤 4</button>
+        </li>
+        <li>
+          <div class="step-text">
+            <b>等待原负缓存到期后自动重查</b>
+            <span>每秒查一次（未到期只走缓存）；到期瞬间回源，拿到新地址。这就是“终端还要等多久”的答案。</span>
+          </div>
+          <button class="btn small primary" data-wizard="wait-expiry">执行步骤 5</button>
+        </li>
+      </ol>
+      <div id="wizard-status" class="wizard-status" aria-live="polite">就绪。建议按 1 → 5 顺序执行，也可在右侧自由查询。</div>
+
+      <div class="timeout-drill">
+        <h3>超时与重试演练</h3>
+        <p class="hint">把全局应答延迟调到 <code>3000ms</code>（超过回源超时 {{ bootstrap.dns_timeout_s }}s），查询已配置的 <code>timeout-demo.lan</code>：本次报超时失败且<strong>不写负缓存</strong>；恢复延迟后立即重试即可成功。</p>
+        <div class="row-actions">
+          <button class="btn small warn" data-wizard="timeout">模拟回源超时并查询</button>
+          <button class="btn small" data-wizard="retry-timeout">恢复延迟 0 并重试</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="config-card">
+      <div class="card-head">
+        <h2>② 权威源配置（可改 A / AAAA / 延迟）</h2>
+        <span class="tag tag-mono" id="ctrl-url-tag"></span>
+      </div>
+
+      <div class="config-scalars">
+        <label class="field">
+          <span>应答延迟 delay_ms <em>0–10000</em></span>
+          <input id="cfg-delay" type="number" min="0" max="10000" step="50" value="0">
+        </label>
+        <label class="field">
+          <span>负缓存 TTL（秒）</span>
+          <input id="cfg-neg-ttl" type="number" min="1" max="3600" step="1" value="10">
+        </label>
+        <label class="field">
+          <span>记录 TTL（秒）</span>
+          <input id="cfg-rec-ttl" type="number" min="1" max="86400" step="1" value="60">
+        </label>
+      </div>
+
+      <div class="records-editor">
+        <table class="records-table">
+          <thead>
+            <tr><th style="width:26%">域名</th><th style="width:34%">A 记录（IPv4，逗号分隔）</th><th style="width:34%">AAAA 记录（IPv6，逗号分隔）</th><th style="width:6%"></th></tr>
+          </thead>
+          <tbody id="records-tbody"></tbody>
+        </table>
+        <button class="btn ghost small" id="add-row-btn" type="button">＋ 添加域名</button>
+      </div>
+
+      <div class="config-actions">
+        <button class="btn primary" id="apply-config-btn" type="button">应用配置到权威源</button>
+        <button class="btn" id="load-defaults-btn" type="button">载入内置示例</button>
+        <button class="btn ghost" id="reload-config-btn" type="button">重新拉取</button>
+      </div>
+      <div id="config-status" class="status-line" aria-live="polite"></div>
+      <p class="hint">⚠️ 应用配置不会清空 Web 缓存：已存在的负缓存仍按写入时的原 TTL 到期；修改负 TTL 也不会延长旧条目。只有过期后才会按新源重新回源。</p>
+    </section>
+  </div>
+
+  <!-- 右列：查询 + 结果 + 缓存 + 日志 -->
+  <div class="col-right">
+    <section class="card" id="query-card">
+      <div class="card-head"><h2>③ 发起查询（后端走真实 DNS 回源）</h2></div>
+
+      <div class="query-bar">
+        <input id="q-name" class="name-input" type="text" value="device.lan"
+               placeholder="输入域名，例如 device.lan" autocomplete="off" spellcheck="false">
+        <div class="seg" id="type-seg" role="group" aria-label="查询类型">
+          <button type="button" class="seg-btn active" data-type="A">A</button>
+          <button type="button" class="seg-btn" data-type="AAAA">AAAA</button>
+        </div>
+        <button class="btn primary" id="query-btn" type="button">查询一次</button>
+      </div>
+
+      <div class="burst-bar">
+        <label class="burst-n">并发次数
+          <input id="burst-n" type="number" min="2" max="20" step="1" value="6">
+        </label>
+        <button class="btn" id="burst-btn" type="button">⚡ 并发同名同类查询</button>
+        <button class="btn ghost" id="both-btn" type="button">A + AAAA 各查一次</button>
+        <span class="hint-inline" id="query-busy"></span>
+      </div>
+
+      <div id="result-area"></div>
+      <div id="burst-area"></div>
+    </section>
+
+    <section class="card" id="cache-card">
+      <div class="card-head">
+        <h2>④ 解析缓存与负缓存剩余时间</h2>
+        <div class="head-actions">
+          <button class="btn ghost small" id="refresh-cache-btn" type="button">刷新</button>
+          <button class="btn danger-ghost small" id="clear-cache-btn" type="button">清空缓存</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th>缓存键 / 类型</th><th>名字</th><th>答复</th><th style="width:22%">剩余 TTL</th><th>来源语义</th>
+            </tr>
+          </thead>
+          <tbody id="cache-tbody">
+            <tr><td colspan="5" class="empty">加载中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" id="stats-card">
+      <div class="card-head">
+        <h2>⑤ 回源次数与回源日志</h2>
+        <div class="head-actions">
+          <button class="btn ghost small" id="reset-stats-btn" type="button">重置计数/日志</button>
+        </div>
+      </div>
+      <div class="stat-cards" id="stat-cards"></div>
+      <div class="table-wrap log-wrap">
+        <table class="grid log-table">
+          <thead>
+            <tr><th style="width:86px">时间</th><th>名字</th><th style="width:52px">类型</th><th style="width:120px">结果</th><th style="width:90px">回源耗时</th><th>详情</th></tr>
+          </thead>
+          <tbody id="log-tbody">
+            <tr><td colspan="6" class="empty">暂无回源记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</main>
+
+<footer class="footer">
+  <p>架构：<code>browser</code> → <code>Flask (app.py / resolver.py)</code> 缓存·负缓存·单飞 → <code>dns_client.py</code> 真实 UDP DNS → <code>dnslib</code> 权威源 (<code>authoritative/dns_authoritative.py</code>)。Docker Compose 一键启动：<code>docker compose up --build</code>，页面 http://localhost:8000 ，权威 DNS 另发布在宿主 5353/udp 便于 dig 直测。</p>
+</footer>
+
+<script src="/static/app.js" defer></script>
+</body>
+</html>

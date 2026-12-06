@@ -1,0 +1,60 @@
+# 内网 DNS 解析演练台
+# 启动：docker compose up --build
+# 页面：http://localhost:8000
+# 权威 DNS 直测（宿主）：dig @127.0.0.1 -p 5353 device.lan A
+services:
+  auth:
+    build:
+      context: ./authoritative
+    image: dns-drill-auth:latest
+    container_name: dns-drill-auth
+    restart: unless-stopped
+    environment:
+      DNS_HOST: "0.0.0.0"
+      DNS_PORT: "53"
+      CTRL_HOST: "0.0.0.0"
+      CTRL_PORT: "8081"
+    ports:
+      # 宿主 5353/udp -> 容器 53/udp，方便用 dig/nslookup 直接验证权威源
+      - "5353:53/udp"
+      # 控制 API 仅绑定本机，配置下发统一走 web 代理
+      - "127.0.0.1:8081:8081/tcp"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8081/health',timeout=3); sys.exit(0 if r.status==200 else 1)"
+      interval: "3s"
+      timeout: "4s"
+      retries: 20
+      start_period: "3s"
+
+  web:
+    build:
+      context: ./web
+    image: dns-drill-web:latest
+    container_name: dns-drill-web
+    restart: unless-stopped
+    depends_on:
+      auth:
+        condition: service_healthy
+    environment:
+      # 容器网络内通过服务名访问权威 DNS 与控制接口
+      AUTH_DNS_HOST: "auth"
+      AUTH_DNS_PORT: "53"
+      AUTH_CTRL_URL: "http://auth:8081"
+      DNS_TIMEOUT: "2.0"
+      WEB_PORT: "8000"
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=3); sys.exit(0 if r.status==200 else 1)"
+      interval: "3s"
+      timeout: "4s"
+      retries: 20
+      start_period: "5s"
